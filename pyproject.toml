@@ -9,6 +9,7 @@ description = "A billing bot for automated invoicing"
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31.0",
+    "google-api-python-client>=2.0.0",
 ]
 
 [project.optional-dependencies]

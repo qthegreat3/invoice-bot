@@ -1,5 +1,6 @@
 """Google Sheets client for reading/writing billing data."""
 
+import os
 from typing import Sequence
 
 from .models import CustomerConfig
@@ -85,38 +86,133 @@ class SheetsClient:
     """
     Abstraction for loading billing configuration from a spreadsheet-like source.
     
-    For v0.1, we will add a simple in-memory implementation for tests.
-    In a later step, we will add a real Google Sheets-backed implementation.
+    Supports two modes:
+    - In-memory mode: Provide `rows` parameter for testing
+    - Google Sheets mode: Provide `spreadsheet_id` to fetch from Google Sheets
     """
 
-    def __init__(self, rows: Sequence[dict[str, str]] | None = None) -> None:
+    def __init__(
+        self,
+        rows: Sequence[dict[str, str]] | None = None,
+        spreadsheet_id: str | None = None,
+        worksheet_name: str = "customers",
+    ) -> None:
         """
         Initialize the SheetsClient.
         
-        If rows is provided, it is used as the backing store (for tests).
-        In the future, we will allow rows to be None and instead pull from Google Sheets.
-        
         Args:
-            rows: Optional sequence of row dictionaries. If None, Google Sheets
-                  integration will be required (not yet implemented).
+            rows: Optional sequence of row dictionaries. If provided, uses in-memory mode.
+            spreadsheet_id: Optional Google Sheets spreadsheet ID. If provided and rows is None,
+                          uses Google Sheets mode.
+            worksheet_name: Name of the worksheet to read from (default: "customers").
+                           Only used when spreadsheet_id is provided.
         """
         self._rows = list(rows) if rows is not None else None
+        self._spreadsheet_id = spreadsheet_id
+        self._worksheet_name = worksheet_name
 
     def load_customers(self) -> list[CustomerConfig]:
         """
-        Load customer configs from the backing rows using parse_customer_rows.
+        Load customer configs from the backing data source.
         
         Returns:
-            List of CustomerConfig objects parsed from the rows.
+            List of CustomerConfig objects parsed from the data.
             
         Raises:
-            NotImplementedError: If no rows were provided (Google Sheets integration
-                                 not yet implemented).
+            ValueError: If neither rows nor spreadsheet_id is provided.
         """
-        if self._rows is None:
-            raise NotImplementedError(
-                "Google Sheets integration not yet implemented. "
-                "Provide rows parameter for in-memory testing."
+        # If in-memory mode (rows provided), use those
+        if self._rows is not None:
+            return parse_customer_rows(self._rows)
+        
+        # If Google Sheets mode (spreadsheet_id provided), fetch from Google Sheets
+        if self._spreadsheet_id is not None:
+            rows = self._load_rows_from_google_sheets()
+            return parse_customer_rows(rows)
+        
+        # Neither mode specified
+        raise ValueError(
+            "Either 'rows' (for in-memory mode) or 'spreadsheet_id' (for Google Sheets mode) "
+            "must be provided."
+        )
+
+    def _load_rows_from_google_sheets(self) -> list[dict[str, str]]:
+        """
+        Load raw row data from Google Sheets using the Google Sheets API.
+        
+        This method:
+        1. Builds a Google Sheets API service client
+        2. Fetches values from the specified worksheet
+        3. Converts the 2D array (header + rows) into a list of dicts
+        
+        Returns:
+            List of dictionaries mapping column names to string values.
+            
+        Raises:
+            ImportError: If google-api-python-client is not installed.
+            Exception: If Google Sheets API call fails (e.g., authentication, network).
+        """
+        try:
+            from google.oauth2 import service_account
+            from googleapiclient.discovery import build
+        except ImportError as e:
+            raise ImportError(
+                "google-api-python-client is required for Google Sheets integration. "
+                "Install it with: pip install google-api-python-client"
+            ) from e
+        
+        # Build the service
+        # Credentials should be provided via environment variable or service account file
+        # For now, we'll use a placeholder that can be configured later
+        credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+        if credentials_path:
+            credentials = service_account.Credentials.from_service_account_file(
+                credentials_path,
+                scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
+            )
+        else:
+            # Try to use default credentials (e.g., from gcloud auth application-default login)
+            # This will raise an error if not configured, which is fine for now
+            from google.auth import default
+            credentials, _ = default(
+                scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"]
             )
         
-        return parse_customer_rows(self._rows)
+        service = build("sheets", "v4", credentials=credentials)
+        
+        # Fetch values from the worksheet
+        # The range format is: "worksheet_name!A:Z" or just "worksheet_name" for all data
+        range_name = f"{self._worksheet_name}!A:Z"
+        
+        try:
+            result = (
+                service.spreadsheets()
+                .values()
+                .get(spreadsheetId=self._spreadsheet_id, range=range_name)
+                .execute()
+            )
+            values = result.get("values", [])
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to fetch data from Google Sheets (spreadsheet_id={self._spreadsheet_id}, "
+                f"worksheet={self._worksheet_name}): {e}"
+            ) from e
+        
+        if not values:
+            return []
+        
+        # First row is the header
+        if len(values) < 1:
+            return []
+        
+        header = [str(cell).strip() for cell in values[0]]
+        
+        # Convert remaining rows to dicts
+        rows = []
+        for row_values in values[1:]:
+            # Pad row to match header length if needed
+            padded_row = row_values + [""] * (len(header) - len(row_values))
+            row_dict = {header[i]: str(padded_row[i]) for i in range(len(header))}
+            rows.append(row_dict)
+        
+        return rows
