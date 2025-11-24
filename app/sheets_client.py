@@ -79,3 +79,44 @@ def parse_customer_rows(rows: Sequence[dict[str, str]]) -> list[CustomerConfig]:
         configs.append(config)
     
     return configs
+
+
+class SheetsClient:
+    """
+    Abstraction for loading billing configuration from a spreadsheet-like source.
+    
+    For v0.1, we will add a simple in-memory implementation for tests.
+    In a later step, we will add a real Google Sheets-backed implementation.
+    """
+
+    def __init__(self, rows: Sequence[dict[str, str]] | None = None) -> None:
+        """
+        Initialize the SheetsClient.
+        
+        If rows is provided, it is used as the backing store (for tests).
+        In the future, we will allow rows to be None and instead pull from Google Sheets.
+        
+        Args:
+            rows: Optional sequence of row dictionaries. If None, Google Sheets
+                  integration will be required (not yet implemented).
+        """
+        self._rows = list(rows) if rows is not None else None
+
+    def load_customers(self) -> list[CustomerConfig]:
+        """
+        Load customer configs from the backing rows using parse_customer_rows.
+        
+        Returns:
+            List of CustomerConfig objects parsed from the rows.
+            
+        Raises:
+            NotImplementedError: If no rows were provided (Google Sheets integration
+                                 not yet implemented).
+        """
+        if self._rows is None:
+            raise NotImplementedError(
+                "Google Sheets integration not yet implemented. "
+                "Provide rows parameter for in-memory testing."
+            )
+        
+        return parse_customer_rows(self._rows)
