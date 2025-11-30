@@ -201,3 +201,131 @@ def test_run_billing_once_integration(tmp_proofs_dir):
         # Check that CSV has header
         assert "date" in content.lower()
 
+
+def test_run_billing_production_smoke(monkeypatch, tmp_path):
+    """
+    Smoke test for run_billing_production that monkeypatches network calls.
+    
+    This test verifies that run_billing_production:
+    - Reads environment variables correctly
+    - Calls run_billing_once with the right parameters
+    - Calls create_draft_via_gmail_api with expected arguments
+    - Calls post_billing_summary_to_slack with expected arguments
+    """
+    from datetime import date
+    import sys
+    from unittest.mock import MagicMock
+    
+    # Mock google.cloud.bigquery before importing anything that uses it
+    mock_bigquery = MagicMock()
+    sys.modules['google'] = MagicMock()
+    sys.modules['google.cloud'] = MagicMock()
+    sys.modules['google.cloud.bigquery'] = mock_bigquery
+    
+    from app.runner import run_billing_production
+    
+    # Set up environment variables
+    monkeypatch.setenv("SHEETS_SPREADSHEET_ID", "test-spreadsheet-id")
+    monkeypatch.setenv("SHEETS_WORKSHEET_NAME", "test-worksheet")
+    monkeypatch.setenv("GMAIL_USER_EMAIL", "test@example.com")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
+    monkeypatch.setenv("SLACK_USER_ID", "U123456")
+    monkeypatch.setenv("GCP_PROJECT", "test-project")
+    monkeypatch.setenv("BIGQUERY_DATASET_ID", "test-dataset")
+    monkeypatch.setenv("BIGQUERY_TABLE_ID", "totango_logged_opd_api_usage")
+    monkeypatch.setenv("TOTANGO_APP_TOKEN", "totango-app-token")
+    
+    # Track calls to network functions
+    gmail_calls = []
+    slack_calls = []
+    
+    # Mock create_draft_via_gmail_api
+    def mock_create_draft(user_email, month, year, line_items):
+        gmail_calls.append({
+            "user_email": user_email,
+            "month": month,
+            "year": year,
+            "line_items": list(line_items),
+        })
+        return "draft-123"
+    
+    # Mock post_billing_summary_to_slack
+    def mock_post_slack(slack_token, user_id, message):
+        slack_calls.append({
+            "slack_token": slack_token,
+            "user_id": user_id,
+            "message": message,
+        })
+    
+    # Monkeypatch the network functions
+    import app.runner
+    monkeypatch.setattr(
+        app.runner,
+        "create_draft_via_gmail_api",
+        mock_create_draft,
+    )
+    monkeypatch.setattr(
+        app.runner,
+        "post_billing_summary_to_slack",
+        mock_post_slack,
+    )
+    
+    # Also need to monkeypatch SheetsClient._load_rows_from_google_sheets
+    # to avoid hitting real Google Sheets API
+    def mock_load_rows(self):
+        return [
+            {
+                "Customer Name": "Test Corp",
+                "Billing Type": "API",
+                "Rate": "0.15",
+                "Active": "yes",
+                "Platform Fee Month": "",
+                "Totango Account ID": "",
+                "Orderly Customer ID": "",
+                "Notes": "",
+            }
+        ]
+    
+    import app.sheets_client
+    monkeypatch.setattr(
+        app.sheets_client.SheetsClient,
+        "_load_rows_from_google_sheets",
+        mock_load_rows,
+    )
+    
+    # Mock BigQueryUsageClient.get_daily_usage to return test data
+    def mock_get_daily_usage(self, account_id, start_date, end_date):
+        from app.models import DailyUsageRow
+        return [
+            DailyUsageRow(date=date(2025, 5, 15), count=100),
+            DailyUsageRow(date=date(2025, 5, 20), count=200),
+        ]
+    
+    import app.totango_client
+    monkeypatch.setattr(
+        app.totango_client.BigQueryUsageClient,
+        "get_daily_usage",
+        mock_get_daily_usage,
+    )
+    
+    # Run the production function
+    today = date(2025, 6, 10)  # Previous month is May 2025
+    run_billing_production(today)
+    
+    # Verify Gmail draft was created
+    assert len(gmail_calls) == 1
+    assert gmail_calls[0]["user_email"] == "test@example.com"
+    assert gmail_calls[0]["month"] == 5  # May
+    assert gmail_calls[0]["year"] == 2025
+    assert len(gmail_calls[0]["line_items"]) == 1  # One active customer
+    # Verify the line item has usage from BigQuery (100 + 200 = 300)
+    line_item = gmail_calls[0]["line_items"][0]
+    assert line_item.api_usage_count == 300
+    
+    # Verify Slack message was posted
+    assert len(slack_calls) == 1
+    assert slack_calls[0]["slack_token"] == "xoxb-test-token"
+    assert slack_calls[0]["user_id"] == "U123456"
+    assert "May 2025" in slack_calls[0]["message"]
+    assert "Test Corp" in slack_calls[0]["message"]
+

@@ -1,18 +1,19 @@
 """Main application runner and orchestration."""
 
 import logging
+import os
 from calendar import monthrange
 from datetime import date
 from typing import Sequence, Tuple
 
 from .billing_engine import get_previous_month, compute_line_item
-from .models import BillingLineItem, CustomerConfig, DailyUsageRow, ExportEvent
+from .models import BillingLineItem
 from .sheets_client import SheetsClient
-from .totango_client import FakeTotangoUsageClient
+from .totango_client import BigQueryUsageClient, FakeTotangoUsageClient, TotangoUsageClient
 from .ui_usage_client import FakeUiUsageClient
 from .proofs import write_totango_usage_csv, write_ui_exports_csv, DEFAULT_PROOFS_DIR
-from .gmail_client import build_billing_draft
-from .slack_client import build_billing_summary_message
+from .gmail_client import build_billing_draft, create_draft_via_gmail_api
+from .slack_client import build_billing_summary_message, post_billing_summary_to_slack
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 def run_billing_once(
     today: date,
     sheet_client: SheetsClient,
-    totango_client: FakeTotangoUsageClient,
+    totango_client: TotangoUsageClient,
     ui_client: FakeUiUsageClient,
     proofs_base_dir: str | None = None,
 ) -> Tuple[Sequence[BillingLineItem], Sequence[Tuple[str, str]], str, str]:
@@ -76,30 +77,30 @@ def run_billing_once(
             
             # If "API" in billing_type
             if "API" in customer.billing_type:
-                if customer.totango_account_id is None:
-                    logger.warning(
-                        f"Customer {customer.name} has API billing type but no Totango Account ID"
-                    )
-                else:
-                    # Fetch daily usage via totango_client.get_daily_usage
-                    daily_usage = totango_client.get_daily_usage(
-                        account_id=customer.totango_account_id,
-                        start_date=start_date,
-                        end_date=end_date,
-                    )
-                    
-                    # Sum to api_usage_count
-                    api_usage_count = sum(row.count for row in daily_usage)
-                    
-                    # Generate a proof CSV via write_totango_usage_csv and append path to proof_links
-                    proof_path = write_totango_usage_csv(
-                        customer=customer,
-                        month=month,
-                        year=year,
-                        daily_usage=daily_usage,
-                        base_dir=base_dir,
-                    )
-                    proof_links.append(proof_path)
+                # Use customer name to match against BigQuery customer_name
+                # The totango_account_id field can be used as an override if provided,
+                # otherwise use customer.name
+                customer_identifier = customer.totango_account_id or customer.name
+                
+                # Fetch daily usage via totango_client.get_daily_usage
+                daily_usage = totango_client.get_daily_usage(
+                    account_id=customer_identifier,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                
+                # Sum to api_usage_count
+                api_usage_count = sum(row.count for row in daily_usage)
+                
+                # Generate a proof CSV via write_totango_usage_csv and append path to proof_links
+                proof_path = write_totango_usage_csv(
+                    customer=customer,
+                    month=month,
+                    year=year,
+                    daily_usage=daily_usage,
+                    base_dir=base_dir,
+                )
+                proof_links.append(proof_path)
             
             # If "UI" in billing_type
             if "UI" in customer.billing_type:
@@ -165,3 +166,113 @@ def run_billing_once(
     
     # Return (line_items, errors, draft.subject, slack_message)
     return (line_items, errors, draft.subject, slack_message)
+
+
+def run_billing_production(today: date) -> None:
+    """
+    Production entrypoint:
+
+    - Reads environment variables:
+      - SHEETS_SPREADSHEET_ID
+      - SHEETS_WORKSHEET_NAME (optional, defaults to "customers")
+      - GMAIL_USER_EMAIL
+      - SLACK_BOT_TOKEN
+      - SLACK_USER_ID
+    - Constructs:
+      - SheetsClient in Google mode
+      - Real Totango and UI usage clients (can be placeholders for now)
+    - Calls run_billing_once(...)
+    - Uses create_draft_via_gmail_api() to create the draft.
+    - Uses post_billing_summary_to_slack() to send the summary.
+
+    Args:
+        today: The reference date (used to compute previous month)
+
+    Raises:
+        ValueError: If required environment variables are missing
+        Exception: If any step fails (network, API, etc.)
+    """
+    # Read environment variables
+    sheets_spreadsheet_id = os.getenv("SHEETS_SPREADSHEET_ID")
+    sheets_worksheet_name = os.getenv("SHEETS_WORKSHEET_NAME", "customers")
+    gmail_user_email = os.getenv("GMAIL_USER_EMAIL")
+    slack_bot_token = os.getenv("SLACK_BOT_TOKEN")
+    slack_user_id = os.getenv("SLACK_USER_ID")
+
+    # Validate required environment variables
+    if not sheets_spreadsheet_id:
+        raise ValueError("SHEETS_SPREADSHEET_ID environment variable is required")
+    if not gmail_user_email:
+        raise ValueError("GMAIL_USER_EMAIL environment variable is required")
+    if not slack_bot_token:
+        raise ValueError("SLACK_BOT_TOKEN environment variable is required")
+    if not slack_user_id:
+        raise ValueError("SLACK_USER_ID environment variable is required")
+
+    logger.info(f"Starting production billing run for {today}")
+
+    # Construct SheetsClient in Google mode
+    sheet_client = SheetsClient(
+        rows=None,
+        spreadsheet_id=sheets_spreadsheet_id,
+        worksheet_name=sheets_worksheet_name,
+    )
+
+    # Construct BigQueryUsageClient to query BigQuery for usage data
+    gcp_project = os.getenv("GCP_PROJECT")
+    bigquery_dataset_id = os.getenv("BIGQUERY_DATASET_ID", "default")
+    bigquery_table_id = os.getenv("BIGQUERY_TABLE_ID", "totango_logged_opd_api_usage")
+    
+    if not gcp_project:
+        raise ValueError("GCP_PROJECT environment variable is required for BigQuery integration")
+    
+    totango_client = BigQueryUsageClient(
+        project_id=gcp_project,
+        dataset_id=bigquery_dataset_id,
+        table_id=bigquery_table_id,
+    )
+    logger.info(f"Using BigQueryUsageClient: {gcp_project}.{bigquery_dataset_id}.{bigquery_table_id}")
+
+    # TODO: Replace with real UiUsageClient when implemented
+    # For now, use FakeUiUsageClient with empty map
+    ui_client = FakeUiUsageClient(exports_map={})
+    logger.warning("Using FakeUiUsageClient - replace with real client in production")
+
+    # Call run_billing_once
+    line_items, errors, draft_subject, slack_message = run_billing_once(
+        today=today,
+        sheet_client=sheet_client,
+        totango_client=totango_client,
+        ui_client=ui_client,
+        proofs_base_dir=None,  # Use default proofs directory
+    )
+
+    logger.info(f"Processed {len(line_items)} line items, {len(errors)} errors")
+
+    # Use create_draft_via_gmail_api() to create the draft
+    month, year = get_previous_month(today)
+    try:
+        draft_id = create_draft_via_gmail_api(
+            user_email=gmail_user_email,
+            month=month,
+            year=year,
+            line_items=line_items,
+        )
+        logger.info(f"Created Gmail draft: {draft_id}")
+    except Exception as e:
+        logger.error(f"Failed to create Gmail draft: {e}", exc_info=True)
+        raise
+
+    # Use post_billing_summary_to_slack() to send the summary
+    try:
+        post_billing_summary_to_slack(
+            slack_token=slack_bot_token,
+            user_id=slack_user_id,
+            message=slack_message,
+        )
+        logger.info(f"Posted Slack summary to user {slack_user_id}")
+    except Exception as e:
+        logger.error(f"Failed to post Slack message: {e}", exc_info=True)
+        raise
+
+    logger.info("Production billing run completed successfully")

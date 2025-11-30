@@ -1,9 +1,12 @@
 """Slack client for notifications and interactions."""
 
+import logging
 from datetime import date
 from typing import Sequence
 
 from .models import BillingLineItem
+
+logger = logging.getLogger(__name__)
 
 
 def build_billing_summary_message(
@@ -87,3 +90,52 @@ def build_billing_summary_message(
     lines.append(f'Draft email ready in your Gmail: "{draft_subject}"')
     
     return "\n".join(lines)
+
+
+def post_billing_summary_to_slack(
+    slack_token: str,
+    user_id: str,
+    message: str,
+) -> None:
+    """
+    Use the Slack Web API (via slack_sdk) to send
+    the given message as a DM to the given user_id.
+
+    This is a thin wrapper to be used in production. Tests should NOT
+    call this function; they should stick to build_billing_summary_message().
+
+    Args:
+        slack_token: Slack bot token (xoxb-...)
+        user_id: Slack user ID to send DM to
+        message: The message text to send
+
+    Raises:
+        ImportError: If slack-sdk is not installed
+        Exception: If Slack API call fails (e.g., authentication, network)
+    """
+    try:
+        from slack_sdk import WebClient
+        from slack_sdk.errors import SlackApiError
+    except ImportError as e:
+        raise ImportError(
+            "slack-sdk is required for Slack integration. "
+            "Install it with: pip install slack-sdk"
+        ) from e
+
+    client = WebClient(token=slack_token)
+
+    try:
+        # Open a DM conversation with the user
+        # conversations.open returns a channel ID for the DM
+        response = client.conversations_open(users=user_id)
+        channel_id = response["channel"]["id"]
+
+        # Post the message to the DM channel
+        client.chat_postMessage(channel=channel_id, text=message)
+        logger.info(f"Posted billing summary to Slack user {user_id}")
+    except SlackApiError as e:
+        logger.error(f"Slack API error: {e.response['error']}", exc_info=True)
+        raise RuntimeError(f"Failed to post message to Slack: {e.response['error']}") from e
+    except Exception as e:
+        logger.error(f"Failed to post message to Slack: {e}", exc_info=True)
+        raise RuntimeError(f"Failed to post message to Slack: {e}") from e

@@ -3,7 +3,11 @@
 from datetime import date
 
 from app.models import DailyUsageRow, ExportEvent
-from app.totango_client import FakeTotangoUsageClient, TotangoUsageClient
+from app.totango_client import (
+    FakeTotangoUsageClient,
+    TotangoUsageClient,
+    TotangoSearchUsageClient,
+)
 from app.ui_usage_client import FakeUiUsageClient, UiUsageClient
 
 
@@ -250,4 +254,99 @@ def test_fake_ui_usage_client_single_day_range():
     assert result[0].date == date(2025, 6, 15)
     assert result[0].npi_count == 10
     assert result[0].export_id == "exp-1"
+
+
+def test_totango_search_usage_client_parses_usage(monkeypatch):
+    """Ensure TotangoSearchUsageClient pulls the last selected_fields value."""
+    sample_response = {
+        "response": {
+            "accounts": {
+                "hits": [
+                    {
+                        "name": "vorihealth",
+                        "display_name": "vorihealth",
+                        "selected_fields": ["Customer", "Paying", "red", 12000, "vorihealth", 0, 8261],
+                    },
+                    {
+                        "name": "FreeMarketHealth",
+                        "display_name": "Free Market Health",
+                        "selected_fields": ["Customer", "Paying", "green", 2400, "Free Market Health", 0, 20067],
+                    },
+                ]
+            }
+        }
+    }
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return sample_response
+
+    captured = {}
+
+    def fake_post(self, url, data, timeout):
+        captured["url"] = url
+        captured["data"] = data
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr("app.totango_client.requests.Session.post", fake_post, raising=False)
+
+    client = TotangoSearchUsageClient(app_token="token-123")
+    results = list(
+        client.get_daily_usage(
+            account_id="vorihealth",
+            start_date=date(2025, 5, 1),
+            end_date=date(2025, 5, 31),
+        )
+    )
+
+    assert len(results) == 1
+    assert results[0].date == date(2025, 5, 31)
+    assert results[0].count == 8261
+    assert "query" in captured["data"]
+    assert "vorihealth" in captured["data"]["query"]
+    assert captured["url"].endswith("/search/accounts")
+
+
+def test_totango_search_usage_client_filters_non_matches(monkeypatch):
+    """Ensure we return empty results when the account is not in hits."""
+    sample_response = {
+        "response": {
+            "accounts": {
+                "hits": [
+                    {
+                        "name": "other",
+                        "display_name": "Other",
+                        "selected_fields": ["Customer", 0, 100],
+                    }
+                ]
+            }
+        }
+    }
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return sample_response
+
+    def fake_post(self, url, data, timeout):
+        return FakeResponse()
+
+    monkeypatch.setattr("app.totango_client.requests.Session.post", fake_post, raising=False)
+
+    client = TotangoSearchUsageClient(app_token="token-123")
+    results = list(
+        client.get_daily_usage(
+            account_id="missing",
+            start_date=date(2025, 5, 1),
+            end_date=date(2025, 5, 31),
+        )
+    )
+
+    assert results == []
 

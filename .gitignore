@@ -2,3 +2,5 @@ app/__pycache__
 app/__init__.py
 tests/__pycache__
 tests/__init__.py
+__pycache__
+proofs/2025-5/test-corp_api_usage.csv
